@@ -265,7 +265,7 @@ unsafe fn paint(h: HWND) {
         let (bg, fg) = match id {
             _ if !en => (mix(pal.bg, pal.text, 0.04), ui::off()),
             RESTORE => (if hot { mix(pal.accent, 0xFF_FFFF, 0.12) } else { pal.accent }, 0xFF_FFFF),
-            EMPTY => (mix(pal.bg, RED, if hot { 0.34 } else { 0.22 }), mix(RED, 0xFF_FFFF, 0.55)),
+            EMPTY => (mix(pal.bg, RED, if hot { 0.34 } else { 0.22 }), winrust_common::style::rgb(255, 0, 0)),
             _ => (mix(pal.bg, pal.text, if hot { 0.13 } else { 0.08 }), pal.text),
         };
         ui::fill(dc, r, bg, ui::sc(10));

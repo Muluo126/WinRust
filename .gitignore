@@ -5,3 +5,6 @@ target/
 *.log
 .claude/
 CLAUDE.md
+/dist/
+__pycache__/
+*.pyc

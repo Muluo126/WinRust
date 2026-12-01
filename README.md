@@ -1,3 +1,5 @@
+> **Muluo126 customization fork:** [changes, installation and upstream synchronization](docs/fork-customizations.zh-CN.md) · [download fork builds](https://github.com/Muluo126/WinRust/actions/workflows/build.yml). The original project introduction and upstream links are retained below.
+
 <p align="center"><img src="assets/logo.svg" alt="WinRust" width="140"></p>
 
 <h1 align="center">WinRust</h1>

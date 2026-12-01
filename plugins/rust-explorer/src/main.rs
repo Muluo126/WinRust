@@ -30,6 +30,8 @@ mod preview; // the picture next to the pointer over pictures and videos
 mod power; // the desktop's Alt+F4: shut down, restart, sleep, sign out
 mod ui; // the look: palette, painted tabs / toolbar / address pill / status line, dark theme
 mod recycle; // rust-explorer --bin: the Recycle Bin window (restore, delete, empty) without Explorer
+mod network; // UNC server roots enumerate SMB shares instead of filesystem directories
+mod picker; // standalone selection UI for the file-dialog command mod
 
 static DESKTOP: AtomicBool = AtomicBool::new(false);
 fn desk() -> bool { DESKTOP.load(Relaxed) }
@@ -313,6 +315,7 @@ fn tool(name: &str) -> Option<PathBuf> {
 /// Same list as photoview's EXTS.
 /// Windows' "single-click to open an item" folder option (#139): a click opens, a click on empty space goes up.
 fn single_click() -> bool {
+    if picker::enabled() { return false; }
     let mut f: SHELLFLAGSTATE = unsafe { std::mem::zeroed() };
     unsafe { SHGetSettings(&mut f, SSF_DOUBLECLICKINWEBVIEW) };
     f._bitfield & 0x20 == 0 // fDoubleClickInWebView, the 6th flag
@@ -413,6 +416,13 @@ fn real_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
 
 /// Enter / double click on a row.
 unsafe fn activate(h: HWND, p: PathBuf, is_dir: bool) {
+    if picker::enabled() {
+        if is_dir { load(h, p); } else {
+            let selected = selected().2;
+            unsafe { picker::accept(h, if selected.len() > 1 && selected.contains(&p) { selected } else { vec![p] }); }
+        }
+        return;
+    }
     // a file inside a zip: a real copy in the temp folder first
     let p = match zip_names(std::slice::from_ref(&p)) {
         Some((arc, names)) if !is_dir => match materialize(&arc, &names) {
@@ -566,10 +576,23 @@ unsafe fn apply_icon_size(list: HWND) {
     put(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, il as isize);
     if old != 0 { ImageList_Destroy(old as _); }
     set_desktop_spacing(list);
-    let font = windows_sys::Win32::Graphics::Gdi::CreateFontW(-ui::sc((13 * scale + 50) / 100), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, w(ui::ui_face()).as_ptr());
+    apply_desktop_font(list);
+}
+
+/// Use ClearType on the actual wallpaper. Some custom fonts render without any antialiasing
+/// at small sizes with ANTIALIASED_QUALITY. A live wallpaper needs grayscale instead, because
+/// its color-keyed icon layer cannot correctly blend ClearType's colored edge pixels.
+unsafe fn apply_desktop_font(list: HWND) {
+    use windows_sys::Win32::Graphics::Gdi::{ANTIALIASED_QUALITY, CLEARTYPE_QUALITY, CreateFontW};
+    let scale = desktop_scale() as i32;
+    let quality = if desk::live() { ANTIALIASED_QUALITY } else { CLEARTYPE_QUALITY };
+    if let Some(path) = env::var_os("WINRUST_FONT_DIAGNOSTICS") {
+        let _ = fs::write(path, format!("face={}\npixels={}\nquality={}\nlive={}\n", ui::ui_face(), ui::sc((13 * scale + 50) / 100), quality, desk::live()));
+    }
+    let font = unsafe { CreateFontW(-ui::sc((13 * scale + 50) / 100), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, quality as u32, 0, w(ui::ui_face()).as_ptr()) };
     put(list, WM_SETFONT, font as usize, 1);
     let old_font = DESK_FONT.replace(font as isize);
-    if old_font != 0 { windows_sys::Win32::Graphics::Gdi::DeleteObject(old_font as _); }
+    if old_font != 0 { unsafe { windows_sys::Win32::Graphics::Gdi::DeleteObject(old_font as _) }; }
 }
 fn icons_hidden() -> bool { icons_marker().exists() }
 fn set_icons_hidden(hide: bool) {
@@ -686,6 +709,7 @@ unsafe fn bg_menu(h: HWND) {
 /// Command line -> (folder to open, file to select there). Understands `/select,"C:\a\b.txt"` (what browsers and other
 /// apps pass for "show in folder"), a plain folder, or a plain file path (its folder, file selected).
 fn start_target() -> (PathBuf, Option<String>) {
+    if let Some(initial) = picker::initial() { return (initial, None); }
     let mut a = env::args().skip(1);
     let mut p = a.next().unwrap_or_default();
     if p.to_lowercase().starts_with("/select,") || p.to_lowercase().starts_with("--select") {
@@ -799,6 +823,7 @@ fn label(dir: &PathBuf) -> String {
 /// Rows of `dir`, folders first. Desktop mode merges the public desktop (absolute names) and hides hidden files.
 /// None = `dir` itself is unreadable.
 fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
+    if !desk() && network::server_root(dir).is_some() { return server_rows(dir).ok(); }
     if sh::is_portable(dir) {
         let mut rows: Vec<Row> = sh::portable_rows(dir)?.into_iter().map(|(name, folder)| Row { name, dir: folder, size: 0, time: 0, icon: -1, thumb: -2, hdr: false }).collect();
         sort_rows(&mut rows, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
@@ -830,11 +855,32 @@ fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
     Some(rows)
 }
 
+fn server_rows(dir: &Path) -> std::io::Result<Vec<Row>> {
+    let mut rows: Vec<Row> = network::shares(dir)?.into_iter().map(|name| Row { name, dir: true, size: 0, time: 0, icon: -1, thumb: -2, hdr: false }).collect();
+    sort_rows(&mut rows, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
+    Ok(rows)
+}
+
 /// Loads `dir` into the virtual list and the active tab. Unreadable dir (access denied, gone) leaves the view unchanged.
 /// Never call with ST borrowed: the list sends GETDISPINFO back into the window proc.
-fn load(h: HWND, dir: PathBuf) {
-    let Some(rows) = rows_of(&dir) else { return };
-    if !desk() { unsafe { SetWindowTextW(h, w(&dir.to_string_lossy()).as_ptr()) }; }
+fn load(h: HWND, mut dir: PathBuf) {
+    if network::is_unc(&dir) || dir.to_string_lossy().starts_with("//") { dir = network::normalize(&dir.to_string_lossy()); }
+    let mut rows = if !desk() && network::server_root(&dir).is_some() {
+        match server_rows(&dir) {
+            Ok(rows) => rows,
+            Err(error) => { warn(h, &format!("{}\n{error}", dir.display())); return; }
+        }
+    } else {
+        let Some(rows) = rows_of(&dir) else {
+            if network::is_unc(&dir) {
+                if let Err(error) = fs::read_dir(&dir) { warn(h, &format!("{}\n{error}", dir.display())); }
+            }
+            return;
+        };
+        rows
+    };
+    if picker::enabled() { rows.retain(|row| row.dir || row.hdr || picker::visible(&row.name)); }
+    if !desk() { unsafe { SetWindowTextW(h, w(&picker::title(&dir)).as_ptr()) }; }
     let (list, tab, edit, active, n) = ST.with_borrow_mut(|st| {
         if let Some(t) = st.tabs.get_mut(st.active) { *t = dir.clone(); }
         st.dir = dir.clone(); st.rows = rows;
@@ -850,6 +896,7 @@ fn load(h: HWND, dir: PathBuf) {
     put(list, LVM_DELETEALLITEMS, 0, 0);
     if desk() { desk::fill(list, n); } else { put(list, LVM_SETITEMCOUNT, n, 0); }
     folder_sizes(h, dir, ST.with_borrow(|st| st.rows.iter().filter(|r| r.dir && !r.hdr).map(|r| r.name.clone()).collect()));
+    unsafe { picker::changed(); }
 }
 
 /// Asks the rust-search service of drive `d` (see plugins/rust-search): terms in, one path per line out.
@@ -958,7 +1005,7 @@ fn tree_size(p: &std::path::Path, stale: &dyn Fn() -> bool) -> u64 {
 /// Fills the Size column of the folders in `dir` in the background, one folder at a time; a new listing stops it.
 /// shortcut: walks with read_dir (no MFT, no cache); a drive root is skipped because that walk is the whole disk.
 fn folder_sizes(h: HWND, dir: PathBuf, names: Vec<String>) {
-    if desk() || dir.parent().is_none() || names.is_empty() { return; }
+    if desk() || network::is_unc(&dir) || dir.parent().is_none() || names.is_empty() { return; }
     let (era, hw) = (GEN.load(Relaxed), h as usize);
     std::thread::spawn(move || {
         let stale = || GEN.load(Relaxed) != era;
@@ -1684,6 +1731,8 @@ mod desk {
         static LIVE: Cell<bool> = const { Cell::new(false) }; // a live wallpaper is running in WORKERW
     }
 
+    pub fn live() -> bool { LIVE.get() }
+
     /// The live-wallpaper window follows the desktop's size (monitors added, removed or resized).
     pub unsafe fn size_workerw(cw: i32, ch: i32) {
         let ww = WORKERW.get() as HWND;
@@ -1903,6 +1952,7 @@ mod desk {
         let ww = WORKERW.get() as HWND;
         let live = !ww.is_null() && IsWindow(ww) != 0 && !GetWindow(ww, GW_CHILD).is_null();
         if live == LIVE.replace(live) { return; }
+        super::apply_desktop_font(list);
         // the list stays "transparent" (its background is what the desktop paints: the key colour while live, see erase()),
         // so it keeps drawing the label shadows; the colour key then cuts the background out
         let ex = GetWindowLongPtrW(list, GWL_EXSTYLE);
@@ -2043,7 +2093,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     EDIT_OLD.store(SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_proc as *const () as isize), std::sync::atomic::Ordering::Relaxed);
                 }
                 let view = if desk() { LVS_ICON } else { LVS_REPORT };
-                let list = CreateWindowExW(0, w("SysListView32").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | view | if desk() { 0 } else { LVS_OWNERDATA } | LVS_EDITLABELS | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
+                let list = CreateWindowExW(0, w("SysListView32").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | view | if desk() { 0 } else { LVS_OWNERDATA } | if picker::multiple() { 0 } else { LVS_SINGLESEL } | LVS_EDITLABELS | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
                 put(list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize);
                 let mut fi: SHFILEINFOW = std::mem::zeroed();
                 let il = SHGetFileInfoW(w("C:\\").as_ptr(), 0, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
@@ -2056,7 +2106,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     for msg in [LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR] { put(list, msg, 0, CLR_NONE); }
                     put(list, LVM_SETTEXTCOLOR, 0, 0x00FF_FFFF);
                     reload_wall();
-                    // grey (not ClearType) smoothing: on a live wallpaper the labels sit on a colour key, where ClearType leaves coloured fringes
+                    // Font quality follows live-wallpaper mode: ClearType on the picture, grayscale on a color key.
                     // like explorer's desktop: wallpaper apps look for a SHELLDLL_DefView under Progman
                     CreateWindowExW(0, w("SHELLDLL_DefView").as_ptr(), ptr::null(), WS_CHILD, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
                     SetTimer(h, 7, 2000, None); // live wallpaper on / off (desk::check_live)
@@ -2076,6 +2126,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     preview::attach(list);
                 }
                 ST.with_borrow_mut(|st| { st.list = list; st.tab = tab; st.edit = edit; st.tabs = vec![PathBuf::new()]; });
+                picker::create(h);
                 if !desk() { ui::place_edit(tab); }
                 let _ = sh::register_drop(list as _, h as isize);
                 if !desk() { let _ = sh::register_drop(ui::nav_window() as _, h as isize); } // drops onto the left pane's folders
@@ -2149,7 +2200,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     3 => tab_new(),
                     4 => nav(h, true),
                     5 => nav(h, false),
-                    6 => { if let Some(p) = cur_dir().parent() { load(h, p.to_path_buf()) } }
+                    6 => { if let Some(p) = network::parent(&cur_dir()) { load(h, p) } }
                     7 => { ui::nav_refresh(); reload(h) }
                     8 => toggle_view(h),
                     9 => search_focus(),
@@ -2168,7 +2219,19 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     }
                     20 => { if let Some(p) = ui::nav_path(lp as usize) { load(h, p); } } // a folder in the left pane
                     21 => { if let Some(p) = ui::crumb_path(lp as usize) { load(h, p); } } // a part of the path in the address pill
-                    22 => { if let Some(p) = ui::nav_path(lp as usize).filter(|p| !sh::is_portable(p)) { let _ = sh::show(h, &[p], &[]); ui::nav_init(ui::nav_wnd()); ui::nav_dirty(); } } // right-click in the left pane: Eject etc.
+                    22 => {
+                        if let Some(p) = ui::nav_path(lp as usize).filter(|p| !sh::is_portable(p)) {
+                            // The navigation window routes its menu here. Windows' own
+                            // pin verb uses a different store from Rust-explorer's pins.
+                            let extra = if ui::pins().contains(&p) {
+                                vec![(MENU_PIN, t!("Открепить от быстрого доступа", "Unpin from Quick access", ja: "クイック アクセスからピン留めを解除", pt: "Desafixar do Acesso rápido", zh: "从快速访问取消固定"))]
+                            } else { vec![] };
+                            if sh::show(h, std::slice::from_ref(&p), &extra).ok().flatten() == Some(MENU_PIN) {
+                                ui::toggle_pin(&p);
+                            }
+                            ui::nav_refresh();
+                        }
+                    }
                     _ => {}
                 }
                 0
@@ -2190,7 +2253,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 let list = ST.with_borrow(|st| st.list);
                 match nm.code {
                     NM_CUSTOMDRAW if nm.hwndFrom == list && !desk() => return ui::list_draw(lp), // the rows are painted by hand
-                    LVN_ITEMCHANGED | LVN_ODSTATECHANGED => ui::status_dirty(h), // selection count in the status line
+                    LVN_ITEMCHANGED | LVN_ODSTATECHANGED => { ui::status_dirty(h); picker::changed(); }, // selection count in the status line
                     // typing a letter jumps to the next row that starts with it (#81): a virtual list asks us to search
                     LVN_ODFINDITEMW if nm.hwndFrom == list => {
                         let f = &*(lp as *const NMLVFINDITEMW);
@@ -2300,7 +2363,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             0x1B if jobs::busy() => { jobs::cancel(); return 0; } // Esc stops packing / unpacking
                             0x2E if !paths.is_empty() && !in_zip() => { let _ = sh::fileop(h, sh::Op::Delete, &paths, &dir); }
                             // Space: a quick look. Pictures open in photoview, videos / text / anything else in its default app
-                            0x20 if !desk() => if let Some(p) = paths.first().filter(|p| p.is_file()) { activate(h, p.clone(), false); },
+                            0x20 if !desk() && !picker::enabled() => if let Some(p) = paths.first().filter(|p| p.is_file()) { activate(h, p.clone(), false); },
                             0x71 if !in_zip() => {
                                 let i = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
                                 if i >= 0 { put(list, LVM_EDITLABELW, i as usize, 0); }
@@ -2410,11 +2473,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 if wp == 13 {
                     let mut buf = vec![0u16; GetWindowTextLengthW(edit) as usize + 1];
                     let n = GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32) as usize;
-                    let p = PathBuf::from(String::from_utf16_lossy(&buf[..n]).trim().trim_matches('"'));
+                    let p = network::normalize(&String::from_utf16_lossy(&buf[..n]));
                     let text = String::from_utf16_lossy(&buf[..n]);
                     if let Some(q) = text.trim().strip_prefix('?') {
                         if !q.trim().is_empty() { search(h, q.trim()); SetFocus(list); return 0; } // keep the query in the bar
-                    } else if p.is_dir() || zipx::split_zip(&p).is_some() { load(h, p); } // also a path inside a .zip
+                    } else if picker::enabled() && p.is_file() { picker::accept(h, vec![p]); }
+                    else if network::is_unc(&p) || p.is_dir() || zipx::split_zip(&p).is_some() { load(h, p); } // also a server root or a path inside a .zip
                 }
                 SetWindowTextW(edit, w(&cur_dir().to_string_lossy()).as_ptr()); // also undoes a bad path / Esc
                 SetFocus(list);
@@ -2435,7 +2499,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             // Alt+F4 on the desktop or its icon list (Windows passes it up to us) ends up here. Like Explorer's desktop it
             // offers to shut down; DefWindowProcW would destroy the desktop, wallpaper and icons included (#189)
             WM_CLOSE if desk() => { power::ask(); 0 }
-            WM_DESTROY => { if !desk() { save_place(h); } shellwin::revoke(); PostQuitMessage(0); 0 }
+            WM_CLOSE if picker::enabled() => { picker::cancel(h); 0 }
+            WM_TIMER if picker::enabled() && wp == picker::TIMER => { picker::tick(h); 0 }
+            WM_DESTROY => { if !desk() && !picker::enabled() { save_place(h); } picker::on_destroy(); shellwin::revoke(); PostQuitMessage(0); 0 }
             _ => DefWindowProcW(h, m, wp, lp),
         }
     }
@@ -2456,6 +2522,7 @@ fn bin_wanted() -> bool {
 }
 
 fn main() {
+    if !picker::init() { return; }
     let bin = bin_wanted();
     if let Some(t) = namespace_target().filter(|_| !bin) {
         // control.exe opens its own window; explorer.exe given a namespace address opens it directly (no folder verb involved)
@@ -2486,6 +2553,7 @@ fn main() {
         if bin { return recycle::run(); }
         let inst = GetModuleHandleW(ptr::null());
         let cls = w("RustExplorer");
+        picker::register(inst);
         let desktop = env::args().nth(1).as_deref() == Some("--desktop");
         // desktop without a wallpaper file shows black, not window white
         // desktop: COLOR_BACKGROUND, the user's solid colour when there is no picture, never black (#108, #111)
@@ -2511,7 +2579,7 @@ fn main() {
                 SORT_ASC.store(a, Relaxed);
             }
             // where it was last closed, maximized again if it was (#71); a first start gets the default size
-            let win = CreateWindowExW(0, cls.as_ptr(), ptr::null(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, ui::sc(1000), ui::sc(660), 0 as _, 0 as _, inst, ptr::null());
+            let win = CreateWindowExW(WS_EX_CONTROLPARENT, cls.as_ptr(), ptr::null(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, ui::sc(1000), ui::sc(660), picker::owner(), 0 as _, inst, ptr::null());
             match saved_place() {
                 // the same API that saved it: rcNormalPosition is in work-area coordinates, which CreateWindow does not use
                 Some((max, r)) => {
@@ -2523,9 +2591,16 @@ fn main() {
                 }
                 None => { ShowWindow(win, SW_SHOWNORMAL); }
             }
+            picker::ready(win);
         }
         let mut msg = std::mem::zeroed();
         while GetMessageW(&mut msg, 0 as _, 0, 0) > 0 {
+            if picker::enabled() && msg.message == WM_KEYDOWN {
+                let root = GetAncestor(msg.hwnd, GA_ROOT);
+                if msg.wParam == 0x1B { picker::cancel(root); continue; }
+                if msg.wParam == 0x0D && windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() == ST.with_borrow(|st| st.list) { picker::choose(root); continue; }
+                if msg.wParam == 0x09 && IsDialogMessageW(root, &msg) != 0 { continue; }
+            }
             // Alt+Left / Right / Up / Enter arrive as WM_SYSKEYDOWN at the list, which never reports them: handle them here
             if msg.message == WM_SYSKEYDOWN && !desk() {
                 let act = match msg.wParam { 0x25 => 1, 0x27 => 2, 0x0D => 3, 0x26 => 4, _ => 0 };

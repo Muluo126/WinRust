@@ -1,2 +1,3 @@
 # The mod store's catalog: one line per mod file in this folder.
 # file.txt | Name | What it does (one short English line) | Author (GitHub name)
+rust-dialog-picker.txt | Rust-explorer file dialogs | Direct file selection for WeChat and Chrome; requires the v0.4 native companion package | Muluo126

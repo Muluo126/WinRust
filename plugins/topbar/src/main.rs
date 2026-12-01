@@ -34,6 +34,7 @@ mod second; // a bar on every other monitor
 mod notif; // notifications under the calendar
 mod thumbs;
 mod wmi;
+mod icons; // trim app artwork margins before fitting the common taskbar size
 use {tray::*, status::*, run::*, shot::*, lang::*, settings::*};
 use windows::{
     Win32::{
@@ -1049,11 +1050,11 @@ unsafe fn lnk_icon(lnk: &[u16], target: &str) -> HICON {
         SHGetFileInfoW(lnk.as_ptr(), 0, &mut sfi, size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_SMALLICON);
         icon = sfi.hIcon;
     }
-    icon
+    let normalized = icons::normalize(icon, icon_px());
+    if normalized.is_null() { icon } else { DestroyIcon(icon); normalized }
 }
 
-/// Size app icons are drawn at. Icons are loaded at exactly this size:
-/// a 32 px icon stretched by DrawIconEx comes out jagged.
+/// Size of the visible app artwork after trimming transparent margins.
 fn icon_px() -> i32 {
     icon_sc(24)
 }
@@ -1061,20 +1062,7 @@ fn icon_px() -> i32 {
 /// Icon of a file, shortcut (its target's icon, no arrow) or shell item ("shell:AppsFolder\<app id>") rendered by the
 /// shell at exactly `px` pixels, the way Explorer gets its icons. Null if the shell has none.
 unsafe fn item_icon(path: &str, px: i32) -> HICON {
-    use windows::Win32::{
-        Foundation::SIZE,
-        UI::Shell::{IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY},
-    };
-    let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide(path).as_ptr()), None) else { return null_mut() };
-    let Ok(f) = item.cast::<IShellItemImageFactory>() else { return null_mut() };
-    let Ok(bmp) = f.GetImage(SIZE { cx: px, cy: px }, SIIGBF_ICONONLY) else { return null_mut() };
-    let color = bmp.0 as HBITMAP;
-    let mask = CreateBitmap(px, px, 1, 1, null()); // ignored: the 32-bit colour bitmap carries the alpha
-    let mut ii = ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
-    let ic = CreateIconIndirect(&mut ii);
-    DeleteObject(mask);
-    DeleteObject(color);
-    ic
+    icons::load(path, px)
 }
 
 thread_local! {
@@ -1083,6 +1071,8 @@ thread_local! {
 
 /// Recreate cached app icons after the size changes so they remain crisp.
 unsafe fn reload_icons() {
+    icons::clear_metrics();
+    META.with_borrow_mut(|m| m.clear()); // cached metadata must not reuse icons freed below
     PINS.with_borrow_mut(|pins| {
         for pin in pins.iter_mut() {
             let icon = lnk_icon(&pin.lnk, &pin.target);
@@ -1106,7 +1096,12 @@ unsafe fn win_icon(w: HWND) -> HICON {
     let exe = exe_of(w);
     let own = |w| {
         let i = icon_of(w);
-        if i.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { i } // never a blank button (#91)
+        let i = if i.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { i };
+        let key = format!("window:{:x}:{:x}", w as usize, i as usize);
+        EXE_ICONS.with_borrow_mut(|m| *m.entry(key).or_insert_with(|| {
+            let normalized = icons::normalize(i, icon_px());
+            if normalized.is_null() { CopyIcon(i) } else { normalized }
+        }))
     };
     if exe.is_empty() || is_host(&exe) {
         // a Store app lives in ApplicationFrameHost: the shell draws the icon of the app id of the frame's CoreWindow
@@ -2210,7 +2205,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             let key = b.pin.map(|p| -(p as isize) - 1).or_else(|| b.wins.first().map(|&w| w as isize)).unwrap_or(0);
             let isz = (icon_px().min(l.bw - sc(6)) as f32 * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key))) as i32;
             if !ic.is_null() {
-                DrawIconEx(dc, cx - isz / 2, mid - isz / 2, ic, isz, isz, 0, null_mut(), DI_NORMAL);
+                icons::draw(dc, cx, mid, ic, isz, l.bw - sc(6));
             }
             if !b.wins.is_empty() {
                 // the running-app pill stands on the edge facing the screen's border
@@ -2437,7 +2432,7 @@ unsafe fn paint(hwnd: HWND) {
             // squeezes on click, grows in when new, lifts a pixel on hover
             let isz = (icon_px().min(l.bw - sc(6)) as f32 * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key))) as i32;
             if !ic.is_null() {
-                DrawIconEx(dc, x + (l.bw - isz) / 2, mid - isz / 2 - sc(2) - (sc(1) as f32 * th) as i32, ic, isz, isz, 0, null_mut(), DI_NORMAL);
+                icons::draw(dc, x + l.bw / 2, mid - sc(2) - (sc(1) as f32 * th) as i32, ic, isz, l.bw - sc(6));
             }
             if !b.wins.is_empty() {
                 let min = b.wins.iter().all(|&w| IsIconic(w) != 0);

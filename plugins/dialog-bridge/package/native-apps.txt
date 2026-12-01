@@ -1,0 +1,4 @@
+# Explicit x64 application basenames, one per line; no wildcard.
+Weixin.exe
+WeChat.exe
+chrome.exe
