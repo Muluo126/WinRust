@@ -35,6 +35,8 @@ jobs:
           workspaces: |
             .
             plugins/rust-search
+      - name: Validate workflow definitions
+        run: powershell -ExecutionPolicy Bypass -File scripts\check-workflows.ps1
       - name: Build all (plugins, payload, installer)
         run: powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
       - name: Build the direct file-dialog mod package
