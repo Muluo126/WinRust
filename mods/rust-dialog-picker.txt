@@ -1,0 +1,6 @@
+# Rust-explorer direct file dialog integration v0.4 (native companion required).
+# Explicit x64 application list; replaces the Open API before any native dialog is shown.
+startup 文件选择接管 = "%LOCALAPPDATA%\WinRust\dialog-bridge\winrust-dialog-native.exe"
+command 启动文件选择接管 = "%LOCALAPPDATA%\WinRust\dialog-bridge\winrust-dialog-native.exe"
+command 停止文件选择接管 = "%LOCALAPPDATA%\WinRust\dialog-bridge\winrust-dialog-native.exe" --stop
+command 配置文件选择接管 = notepad.exe "%LOCALAPPDATA%\WinRust\dialog-bridge\native-apps.txt"

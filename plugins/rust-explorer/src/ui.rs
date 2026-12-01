@@ -746,18 +746,6 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             if BRUSH.get() == 0 { BRUSH.set(CreateSolidBrush(pill()) as isize); }
             return BRUSH.get();
         }
-        WM_RBUTTONUP => {
-            // right click on a pinned folder: unpin it
-            if let Some(p) = nav_hit(y).and_then(nav_path).filter(|p| pins().contains(p)) {
-                let menu = CreatePopupMenu();
-                AppendMenuW(menu, MF_STRING, 1, w(t!("Открепить от быстрого доступа", "Unpin from Quick access", ja: "クイック アクセスからピン留めを解除", pt: "Desafixar do Acesso rápido", zh: "从快速访问取消固定")).as_ptr());
-                let mut pt: POINT = std::mem::zeroed();
-                GetCursorPos(&mut pt);
-                let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, ptr::null());
-                DestroyMenu(menu);
-                if id == 1 { toggle_pin(&p); }
-            }
-        }
         _ => return DefWindowProcW(h, m, wp, lp),
     }
     0
@@ -788,7 +776,7 @@ thread_local! {
 fn pins_file() -> Option<PathBuf> { env::var_os("APPDATA").map(|a| PathBuf::from(a).join("WinRust").join("rust-explorer-pins.txt")) }
 
 pub fn pins() -> Vec<PathBuf> {
-    pins_file().and_then(|f| fs::read_to_string(f).ok()).map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).map(PathBuf::from).collect()).unwrap_or_default()
+    pins_file().and_then(|f| fs::read_to_string(f).ok()).map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).map(crate::network::normalize).collect()).unwrap_or_default()
 }
 
 /// Pins `p` (or unpins it when already pinned) and rebuilds the left pane.
@@ -838,7 +826,7 @@ pub fn nav_init(h: HWND) {
         v.push(NavItem { title: lbl.into(), path: p, glyph: g, cap: None });
     }
     for p in pins() {
-        if p.is_dir() { v.push(NavItem { title: p.file_name().map_or_else(|| p.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned()), path: p, glyph: "\u{E718}", cap: None }); }
+        if crate::network::server_root(&p).is_some() || p.is_dir() { v.push(NavItem { title: p.file_name().map_or_else(|| p.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned()), path: p, glyph: "\u{E718}", cap: None }); }
     }
     v.push(head(t!("Этот компьютер", "This PC", ja: "PC", pt: "Este Computador", zh: "此电脑")));
     unsafe {
@@ -871,8 +859,6 @@ pub fn nav_init(h: HWND) {
     NAV.with_borrow_mut(|n| *n = v);
 }
 
-pub fn nav_wnd() -> HWND { NAVWND.get() as HWND }
-
 pub fn nav_path(i: usize) -> Option<PathBuf> {
     NAV.with_borrow(|n| n.get(i).map(|x| x.path.clone()).filter(|p| !p.as_os_str().is_empty()))
 }
@@ -888,10 +874,11 @@ pub unsafe fn layout_children(cw: i32, ch: i32) {
     let nav = NAVWND.get() as HWND;
     let (top, status) = (sc(CHROME_H), sc(STATUS_H));
     let nw = if cw > sc(760) { sc(NAV_W) } else { 0 };
-    let h = (ch - top - status).max(0);
+    let h = (ch - top - status - crate::picker::height()).max(0);
     MoveWindow(chrome, 0, 0, cw, top, 1);
     MoveWindow(nav, 0, top, nw, h, 1);
     MoveWindow(list, nw, top, cw - nw, h, 1);
+    crate::picker::layout(cw, ch);
     fit_columns(list);
 }
 

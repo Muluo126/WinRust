@@ -1,3 +1,5 @@
+> **Muluo126 定制版**：[改动、安装与上游自动同步说明](docs/fork-customizations.zh-CN.md) · [下载本 fork 构建产物](https://github.com/Muluo126/WinRust/actions/workflows/build.yml)。下方保留原项目介绍与上游链接。
+
 <p align="center"><img src="assets/logo.svg" alt="WinRust" width="160"></p>
 
 <h1 align="center">WinRust</h1>

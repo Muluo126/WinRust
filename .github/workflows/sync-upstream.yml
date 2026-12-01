@@ -1,0 +1,97 @@
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository == 'Muluo126/WinRust'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      changed: ${{ steps.merge.outputs.changed }}
+      clean: ${{ steps.merge.outputs.clean }}
+      base: ${{ steps.merge.outputs.base }}
+      upstream: ${{ steps.merge.outputs.upstream }}
+      sha: ${{ steps.merge.outputs.sha }}
+      branch: ${{ steps.merge.outputs.branch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - id: merge
+        name: Prepare a merge without changing main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/sync-upstream.py prepare --github-repository "$GITHUB_REPOSITORY"
+
+  validate:
+    needs: prepare
+    if: needs.prepare.outputs.changed == 'true' && needs.prepare.outputs.clean == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: ${{ needs.prepare.outputs.sha }}
+      artifacts: true
+
+  publish:
+    needs: [prepare, validate]
+    if: needs.prepare.outputs.changed == 'true' && needs.validate.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Publish only the validated merge, with no force push
+        env:
+          BASE: ${{ needs.prepare.outputs.base }}
+          CANDIDATE: ${{ needs.prepare.outputs.sha }}
+          UPSTREAM: ${{ needs.prepare.outputs.upstream }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/sync-upstream.py publish --base "$BASE" --candidate "$CANDIDATE" --upstream "$UPSTREAM" --github-repository "$GITHUB_REPOSITORY"
+
+  review:
+    needs: [prepare, validate]
+    if: always() && needs.prepare.outputs.changed == 'true' && (needs.prepare.outputs.clean != 'true' || needs.validate.result == 'failure')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Open a review PR for conflicts or failed validation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CANDIDATE_BRANCH: ${{ needs.prepare.outputs.branch }}
+          UPSTREAM_SHA: ${{ needs.prepare.outputs.upstream }}
+          MERGE_CLEAN: ${{ needs.prepare.outputs.clean }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        shell: bash
+        run: |
+          if [ -n "$(gh pr list --base main --head "$CANDIDATE_BRANCH" --state open --json number --jq '.[0].number // empty')" ]; then
+            echo "A review PR already exists; leaving its branch and discussion intact."
+            exit 0
+          fi
+          if [ "$MERGE_CLEAN" = true ]; then reason="构建或测试未通过"; else reason="存在合并冲突"; fi
+          printf '上游提交：`%s`\n\n自动同步%s，main 未被修改。请在此分支处理后重新运行 Sync upstream。\n\n检查记录：%s\n' "$UPSTREAM_SHA" "$reason" "$RUN_URL" > /tmp/upstream-review.md
+          gh pr create --base main --head "$CANDIDATE_BRANCH" --title "Sync upstream: ${UPSTREAM_SHA:0:12}（需要检查）" --body-file /tmp/upstream-review.md

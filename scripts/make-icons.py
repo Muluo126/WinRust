@@ -1,5 +1,6 @@
 """Draws the app icons (python scripts\\make-icons.py; needs Pillow) and writes `app.ico` next to each app.
-One look for all: a graphite rounded tile with a soft shadow and a faint top light, one glyph in the app's colour
+Rounded tiles with a soft shadow and a faint top light, one glyph in the app's colour;
+Explorer uses a warm light tile and gold folder, while the other apps retain their graphite tiles
 (the same colours as the page tiles of rust-settings). Everything is drawn 4x too big and shrunk with LANCZOS: smooth edges,
 and every ico frame is made from the master, not stretched from a small one."""
 import io, math, struct, sys
@@ -63,7 +64,7 @@ def cut(c, m):
     c.putalpha(ImageChops.subtract(c.getchannel("A"), m))
 
 
-def tile():
+def tile(light=False):
     t = Image.new("RGBA", (M, M), (0, 0, 0, 0))
     box = (56, 40, M - 56, M - 72)
     shape = mask(rr(box, 224))
@@ -71,7 +72,8 @@ def tile():
     sh = Image.new("RGBA", (M, M), (0, 0, 0, 0))
     sh.paste((0, 0, 0, 120), (0, 26), shape.filter(ImageFilter.GaussianBlur(26)))
     t = Image.alpha_composite(t, sh)
-    body = gradient((40, 43, 53), (21, 23, 29)).convert("RGBA")
+    colors = ((255, 251, 237), (248, 232, 198)) if light else ((40, 43, 53), (21, 23, 29))
+    body = gradient(*colors).convert("RGBA")
     body.putalpha(shape)
     t = Image.alpha_composite(t, body)
     # hairline light along the rim, strongest at the top
@@ -134,7 +136,7 @@ def package(c, col):
 
 
 APPS = {
-    "plugins/rust-explorer": (folder, (10, 132, 255)),
+    "plugins/rust-explorer": (folder, (255, 190, 40)),
     "plugins/rust-settings": (gear, (174, 180, 194)),
     "plugins/topbar": (bar, (124, 134, 255)),
     "plugins/wiztree": (treemap, (255, 159, 10)),
@@ -144,7 +146,7 @@ APPS = {
 
 
 def render(glyph, col):
-    base, _ = tile()
+    base, _ = tile(light=glyph is folder)
     layer = Image.new("RGBA", (M, M), (0, 0, 0, 0))
     glyph(layer, col)
     return Image.alpha_composite(base, layer)

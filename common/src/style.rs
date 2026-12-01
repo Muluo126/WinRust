@@ -582,14 +582,33 @@ fn font_file(name: &str) -> bool {
     std::env::var_os("WINDIR").is_some_and(|w| PathBuf::from(w).join("Fonts").join(name).is_file())
 }
 
-/// The proportional UI font: Windows 11's Segoe UI Variable where it is installed, else Segoe UI.
+fn parse_ui_font(text: &str) -> Option<String> {
+    let face = text.trim().trim_start_matches('\u{feff}').trim();
+    // GDI's LF_FACESIZE includes the trailing NUL. Reject multiline/control input.
+    (!face.is_empty() && face.encode_utf16().count() < 32 && !face.chars().any(char::is_control))
+        .then(|| face.to_owned())
+}
+
+/// An optional font for every WinRust text surface. Restart programs after editing font.txt.
+fn custom_ui_face() -> Option<&'static str> {
+    static FACE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    FACE.get_or_init(|| {
+        let path = std::env::var_os("ProgramData")
+            .map(|p| PathBuf::from(p).join("WinRust").join("font.txt"))?;
+        parse_ui_font(&std::fs::read_to_string(path).ok()?)
+    }).as_deref()
+}
+
+/// The configured UI font, otherwise Windows 11's Segoe UI Variable or Segoe UI.
 pub fn sans_face() -> &'static str {
+    if let Some(face) = custom_ui_face() { return face; }
     static F: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
     F.get_or_init(|| if font_file("SegUIVar.ttf") { "Segoe UI Variable Text" } else { "Segoe UI" })
 }
 
 /// The UI font of the current style.
 pub fn ui_face() -> &'static str {
+    if let Some(face) = custom_ui_face() { return face; }
     match style() {
         s if s.mono() => "Consolas",
         Style::Win98 => "Tahoma",
@@ -606,6 +625,18 @@ pub fn icon_face() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_font_accepts_unicode_and_rejects_invalid_gdi_names() {
+        assert_eq!(parse_ui_font("\u{feff} 超级OPPO圆国标版\r\n").as_deref(), Some("超级OPPO圆国标版"));
+        assert_eq!(parse_ui_font("Segoe UI").as_deref(), Some("Segoe UI"));
+        for invalid in ["", " \r\n", "bad\0face", "two\nlines", "two\tcolumns"] {
+            assert!(parse_ui_font(invalid).is_none());
+        }
+        assert!(parse_ui_font(&"a".repeat(31)).is_some());
+        assert!(parse_ui_font(&"a".repeat(32)).is_none());
+        assert!(parse_ui_font(&"😀".repeat(16)).is_none());
+    }
 
     #[test]
     fn names_round_trip_and_junk_is_normal() {

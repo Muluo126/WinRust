@@ -3,7 +3,7 @@
 # Rebuilds everything (build-all.ps1), pushes pending changes, tags, uploads the exe.
 # For the auto-updater (src/update) it also uploads manifest.txt and manifest.sig, signed with the
 # private key in %USERPROFILE%\.winrust\update-signing.key (tools/winrust-sign). Without that key the release stops.
-param([Parameter(Mandatory)][string]$Version, [string]$Notes)
+param([Parameter(Mandatory)][string]$Version, [string]$Notes, [string]$Repository='Muluo126/WinRust')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 Set-Location $root
@@ -36,8 +36,8 @@ if ($Notes) {
     # through a file: Windows PowerShell mangles double quotes inside a multi-line argument to a native exe
     $nf = Join-Path $env:TEMP "winrust-notes-$Version.md"
     [IO.File]::WriteAllText($nf, $Notes, (New-Object Text.UTF8Encoding $false))
-    gh release create $Version @assets --repo Lemxy/WinRust --title "WinRust $Version" --notes-file $nf
+    gh release create $Version @assets --repo $Repository --title "WinRust $Version" --notes-file $nf
     Remove-Item $nf
 }
-else { gh release create $Version @assets --repo Lemxy/WinRust --title "WinRust $Version" --generate-notes }
+else { gh release create $Version @assets --repo $Repository --title "WinRust $Version" --generate-notes }
 if ($LASTEXITCODE) { throw "gh release create failed (the tag $Version is already pushed: rerun only this step)" }

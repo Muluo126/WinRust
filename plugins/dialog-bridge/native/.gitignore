@@ -1,0 +1,5 @@
+/build/
+/vendor/Detours/include/
+/vendor/Detours/lib.*/
+/vendor/Detours/bin.*/
+/vendor/Detours/src/obj.*/
